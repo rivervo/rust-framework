@@ -1,3 +1,4 @@
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ulid::Ulid;
@@ -126,13 +127,17 @@ pub fn uuid7() -> Uuid {
 /// Generates a ULID, a 26-character ID that holds the system time in milliseconds followed by
 /// random bits.
 ///
-/// IDs sort by the millisecond they were created in, and IDs from the same millisecond sort in
-/// random order.
+/// IDs sort by the millisecond they were created in. Within a process, IDs from the same
+/// millisecond keep increasing too: each one adds 1 to the random bits of the one before it, as
+/// the ULID specification describes for monotonic generation, so rows keyed by these IDs come
+/// back in the order they were created even when they share a millisecond.
 ///
 /// ```
-/// let id = laravel::str::ulid();
+/// let first = laravel::str::ulid();
+/// let second = laravel::str::ulid();
 ///
-/// assert_eq!(id.to_string().len(), 26);
+/// assert_eq!(first.to_string().len(), 26);
+/// assert!(second > first);
 /// ```
 ///
 /// # Panics
@@ -140,7 +145,26 @@ pub fn uuid7() -> Uuid {
 /// Panics when the operating system can't provide random bytes.
 #[must_use]
 pub fn ulid() -> Ulid {
-    Ulid::from_parts(milliseconds(), u128::from_be_bytes(bytes()))
+    const RANDOM_MASK: u128 = (1 << Ulid::RAND_BITS) - 1;
+
+    static LAST: Mutex<(u64, u128)> = Mutex::new((0, 0));
+
+    let now = milliseconds();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    *last = if now > last.0 {
+        (now, u128::from_be_bytes(bytes()) & RANDOM_MASK)
+    } else if last.1 == RANDOM_MASK {
+        // Every random bit is already set, so the ID moves on to the next millisecond...
+        (last.0 + 1, u128::from_be_bytes(bytes()) & RANDOM_MASK)
+    } else {
+        // The clock hasn't moved past the last ID's millisecond, or moved back, so that millisecond
+        // is used again with the next random value...
+        (last.0, last.1 + 1)
+    };
+    let (millis, random) = *last;
+    drop(last);
+
+    Ulid::from_parts(millis, random)
 }
 
 fn milliseconds() -> u64 {
@@ -220,5 +244,37 @@ mod tests {
         assert!(seconds * 1000 + u64::from(nanos / 1_000_000) >= before);
         assert!(ulid.timestamp_ms() >= before);
         assert_ne!(uuid(), v4);
+    }
+
+    #[test]
+    fn ulids_increase_within_a_millisecond() {
+        let ids: Vec<Ulid> = (0..10_000).map(|_| ulid()).collect();
+
+        for pair in ids.windows(2) {
+            assert!(pair[1] > pair[0], "{} came after {}", pair[1], pair[0]);
+            assert!(pair[1].to_string() > pair[0].to_string());
+        }
+        assert!(
+            ids.windows(2)
+                .any(|pair| pair[0].timestamp_ms() == pair[1].timestamp_ms())
+        );
+    }
+
+    #[test]
+    fn ulids_increase_across_threads() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..2_000).map(|_| ulid()).collect::<Vec<_>>()))
+            .collect();
+        let mut all = Vec::new();
+        for thread in threads {
+            let ids = thread.join().expect("the thread finished");
+            assert!(ids.windows(2).all(|pair| pair[1] > pair[0]));
+            all.extend(ids);
+        }
+
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
     }
 }
