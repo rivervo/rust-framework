@@ -1,3 +1,4 @@
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ulid::Ulid;
@@ -103,14 +104,16 @@ pub fn uuid() -> Uuid {
 /// Generates a version 7 UUID, which holds the system time in milliseconds followed by random
 /// bits.
 ///
-/// IDs sort by the millisecond they were created in, and IDs from the same millisecond sort in
-/// random order.
+/// IDs sort by the millisecond they were created in. Within a process, IDs from the same
+/// millisecond keep increasing too: each one adds a random amount to the bits after the
+/// timestamp of the one before it, as RFC 9562 section 6.2 describes, so rows keyed by these IDs
+/// come back in the order they were created even when they share a millisecond.
 ///
 /// ```
 /// let first = laravel::str::uuid7();
-/// std::thread::sleep(std::time::Duration::from_millis(2));
+/// let second = laravel::str::uuid7();
 ///
-/// assert!(laravel::str::uuid7() > first);
+/// assert!(second > first);
 /// ```
 ///
 /// # Panics
@@ -118,9 +121,35 @@ pub fn uuid() -> Uuid {
 /// Panics when the operating system can't provide random bytes.
 #[must_use]
 pub fn uuid7() -> Uuid {
-    let random: [u8; 10] = bytes();
+    // The 74 bits after the version and variant: 12 in `rand_a`, then 62 in `rand_b`...
+    const RANDOM_BITS: u32 = 74;
+    const RANDOM_MASK: u128 = (1 << RANDOM_BITS) - 1;
+    // A fresh millisecond starts the random bits below their halfway point, leaving room to grow...
+    const START_MASK: u128 = RANDOM_MASK >> 1;
 
-    uuid::Builder::from_unix_timestamp_millis(milliseconds(), &random).into_uuid()
+    static LAST: Mutex<(u64, u128)> = Mutex::new((0, 0));
+
+    let now = milliseconds();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let (millis, random) = if now > last.0 {
+        (now, u128::from_be_bytes(bytes()) & START_MASK)
+    } else {
+        // The clock hasn't moved past the last ID's millisecond, or moved back, so that millisecond
+        // is used again with a larger random part. A random step keeps the next ID hard to guess...
+        let step = 1 + u128::from(u32::from_be_bytes(bytes()) & 0x00ff_ffff);
+        match last.1.checked_add(step).filter(|random| *random <= RANDOM_MASK) {
+            Some(random) => (last.0, random),
+            None => (last.0 + 1, u128::from_be_bytes(bytes()) & START_MASK),
+        }
+    };
+    *last = (millis, random);
+    drop(last);
+
+    let timestamp = u128::from(millis & 0xffff_ffff_ffff) << 80;
+    let rand_a = (random >> 62) << 64;
+    let rand_b = random & ((1 << 62) - 1);
+
+    Uuid::from_u128(timestamp | (0x7 << 76) | rand_a | (0b10 << 62) | rand_b)
 }
 
 /// Generates a ULID, a 26-character ID that holds the system time in milliseconds followed by
@@ -220,5 +249,41 @@ mod tests {
         assert!(seconds * 1000 + u64::from(nanos / 1_000_000) >= before);
         assert!(ulid.timestamp_ms() >= before);
         assert_ne!(uuid(), v4);
+    }
+
+    #[test]
+    fn version_7_uuids_increase_within_a_millisecond() {
+        let ids: Vec<Uuid> = (0..10_000).map(|_| uuid7()).collect();
+
+        for pair in ids.windows(2) {
+            assert!(pair[1] > pair[0], "{} came after {}", pair[1], pair[0]);
+            assert!(pair[1].to_string() > pair[0].to_string());
+        }
+        assert!(
+            ids.windows(2)
+                .any(|pair| pair[0].as_bytes()[..6] == pair[1].as_bytes()[..6])
+        );
+        for id in &ids {
+            assert_eq!(id.get_version_num(), 7);
+            assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+        }
+    }
+
+    #[test]
+    fn version_7_uuids_increase_across_threads() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..2_000).map(|_| uuid7()).collect::<Vec<_>>()))
+            .collect();
+        let mut all = Vec::new();
+        for thread in threads {
+            let ids = thread.join().expect("the thread finished");
+            assert!(ids.windows(2).all(|pair| pair[1] > pair[0]));
+            all.extend(ids);
+        }
+
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
     }
 }
